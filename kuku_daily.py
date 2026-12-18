@@ -72,7 +72,34 @@ DAILY_TASKS = (("LOGIN", "每日登录"), ("CHAT", "完成一次对话"))
 USERREPORT_URL = BASE_URL + "/api/genflowpro/common/userreport?" + WEB_QUERY
 ACTIVITY_HOME_URL = BASE_URL + "/act/v2/kukuai30/homepage"
 ACTIVITY_SIGN_URL = BASE_URL + "/act/v2/kukuai30/signin"
+ACTIVITY_CLAIM_REWARD_URL = BASE_URL + "/act/v2/kukuai30/claimreward"
+TASK_LIST_URL = BASE_URL + "/api/taskscore/tasklist"
+TASK_COMPLETE_URL = BASE_URL + "/api/genflowpro/activity/taskcomplete"
+LOTTERY_HOME_URL = BASE_URL + "/act/v2/component/lottery/homeinfo"
+LOTTERY_COMMIT_URL = BASE_URL + "/act/v2/component/lottery/lotterycommit"
 SIGNIN30_TID = "291651792210"
+LOTTERY_TID = "652831792323"
+TASK_FROM_PC = "kuku_signin_30_pc"
+TASK_FROM_WEB = "kuku_signin_30_web"
+# kukuai30 任务中心 task_type -> 活动事件类型（来自前端 activity-task.js）
+TASK_EVENT_TYPES = {
+    "249": "CONVERSATION_DAILY_TASK",
+    "251": "VIEW_KNOWLEDGE_SQUARE",
+    "259": "EXPERT_CONVERSATION_TASK",
+    "260": "IMPORT_NETDISK_FILE",
+    "261": "UPLOAD_LOCAL_FILE",
+}
+TASK_NAMES = {
+    "249": "与库库聊聊热门话题",
+    "250": "邀请好友与库库对话",
+    "251": "浏览10s知识广场",
+    "252": "下载客户端",
+    "259": "召唤任意专家并发起对话",
+    "260": "导入一次网盘文件",
+    "261": "上传一次本地文件",
+    "263": "新用户下载客户端",
+}
+INVITE_TASK_TYPES = frozenset(("250", "252", "263"))
 STOKEN_CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".kuku_stoken.json")
 MIN_BDUSS_LEN = 8
 
@@ -622,6 +649,274 @@ def legacy_freepoint_one(
     return True, "本次没有可领取的每日任务"
 
 
+# ────────────────────────── kukuai30 任务中心 ──────────────────────────
+def _activity_common_body():
+    return {
+        "app_id": 123971023,
+        "clienttype": 400,
+        "version": "1.4.4",
+    }
+
+
+def _task_list_url(task_from):
+    query = urllib.parse.urlencode({
+        "task_from": task_from,
+        "app_id": "123971023",
+        "clienttype": "400",
+        "web": "1",
+        "channel": "chunlei",
+        "version": "1.4.4",
+    })
+    return TASK_LIST_URL + "?" + query
+
+
+def fetch_task_list(headers, task_from=TASK_FROM_PC, opener=None):
+    """GET /api/taskscore/tasklist?task_from=... 返回 (tasks, error)。"""
+    status, value, error = request_json(
+        "GET", _task_list_url(task_from), headers, opener=opener, label="任务列表响应")
+    if error:
+        return None, error
+    if status != 200:
+        return None, "任务列表读取失败：http=%s" % status
+    errno = integer(value.get("errno"))
+    if errno not in (None, 0):
+        return None, "任务列表不可读：errno=%s %s" % (errno, response_message(value))
+    data = value.get("data")
+    if isinstance(data, dict):
+        result = data.get("result")
+        if isinstance(result, dict) and isinstance(result.get("list"), list):
+            return result.get("list"), ""
+        if isinstance(data.get("list"), list):
+            return data.get("list"), ""
+    if isinstance(data, list):
+        return data, ""
+    return [], ""
+
+
+def complete_activity_task(headers, task, task_from, opener=None):
+    """POST /api/genflowpro/activity/taskcomplete 上报任务事件。"""
+    task_type = str(task.get("task_type") or "").strip()
+    event_type = TASK_EVENT_TYPES.get(task_type)
+    if not event_type:
+        return False, "该任务类型不支持接口上报（task_type=%s）" % task_type
+    body = dict(_activity_common_body())
+    body.update({
+        "event_type": event_type,
+        "task_from": task_from,
+    })
+    if task.get("task_id_str"):
+        body["task_id_str"] = str(task.get("task_id_str"))
+    if task.get("task_class_id"):
+        body["task_class_id"] = str(task.get("task_class_id"))
+    url = TASK_COMPLETE_URL + "?jsToken="
+    status, value, error = request_json(
+        "POST",
+        url,
+        headers,
+        body=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+        opener=opener,
+        label="任务完成响应",
+    )
+    if error:
+        return False, error
+    if status != 200:
+        return False, "任务上报失败：http=%s" % status
+    errno = integer(value.get("errno"))
+    if errno not in (None, 0):
+        return False, "errno=%s %s" % (errno, response_message(value))
+    return True, ""
+
+
+def claim_continuous_rewards(headers, uk, panel, opener=None):
+    """领取 kukuai30 连续签到里程碑奖励（state=1 或 continuous_days>=day 且未领）。"""
+    awards = panel.get("continuous_awards") if isinstance(panel, dict) else None
+    if not isinstance(awards, list):
+        return {"claimed": [], "failed": []}
+    continuous = max(0, integer(panel.get("continuous_days")) or 0)
+    claimed, failed = [], []
+    for item in awards:
+        if not isinstance(item, dict):
+            continue
+        day = integer(item.get("day"))
+        if not day or day <= 0:
+            continue
+        state = integer(item.get("state")) or 0
+        if state == 2:
+            continue
+        if state != 1 and continuous < day:
+            continue
+        query = urllib.parse.urlencode({
+            "uid": uk,
+            "tid": SIGNIN30_TID,
+            "day": str(day),
+        })
+        url = ACTIVITY_CLAIM_REWARD_URL + "?" + query + "&" + CLIENT_QUERY
+        status, value, error = request_json(
+            "POST", url, headers, body=b"{}", opener=opener, label="连续奖励领取响应")
+        if error or status != 200:
+            failed.append({"day": day, "message": error or ("http=%s" % status)})
+            continue
+        errno = integer(value.get("errno")) if isinstance(value, dict) else None
+        if errno not in (None, 0):
+            failed.append({"day": day, "errno": errno, "message": response_message(value)})
+            continue
+        claimed.append(day)
+    return {"claimed": claimed, "failed": failed}
+
+
+def run_activity_tasks(
+        bduss, web_stoken, extras=None, opener=None, ptoken="", platform="pc"):
+    """执行 kukuai30 任务中心：任务列表 → 非邀请任务上报 → 回读 → 连续奖励领取。"""
+    summary = {
+        "ok": False,
+        "platform": platform,
+        "task_from": TASK_FROM_PC if platform == "pc" else TASK_FROM_WEB,
+        "tasks": [],
+        "completed": [],
+        "failed": [],
+        "skipped": [],
+        "rewards_claimed": [],
+        "rewards_failed": [],
+        "message": "",
+    }
+    try:
+        activity_stoken = prepare_activity_stoken(bduss, web_stoken, ptoken, opener)
+    except Exception as error:
+        summary["message"] = "任务中心会话准备失败：%s" % error
+        return summary
+    headers = activity_headers(bduss, activity_stoken, extras or [], ptoken)
+    uk, error = fetch_activity_uk(headers, opener)
+    if error:
+        summary["message"] = "任务中心会话身份失败：%s" % error
+        return summary
+
+    task_from = summary["task_from"]
+    tasks, error = fetch_task_list(headers, task_from, opener)
+    if error:
+        summary["message"] = error
+        return summary
+    summary["tasks"] = [
+        {
+            "task_type": str(item.get("task_type") or ""),
+            "task_name": str(item.get("task_name") or TASK_NAMES.get(str(item.get("task_type") or ""), "")),
+            "task_status": integer(item.get("task_status")) or 0,
+            "task_id_str": str(item.get("task_id_str") or ""),
+        }
+        for item in tasks if isinstance(item, dict)
+    ]
+
+    for task in tasks:
+        if not isinstance(task, dict):
+            continue
+        task_type = str(task.get("task_type") or "").strip()
+        name = str(task.get("task_name") or TASK_NAMES.get(task_type, task_type))
+        if (integer(task.get("task_status")) or 0) != 0:
+            continue
+        if task_type in INVITE_TASK_TYPES:
+            summary["skipped"].append({"task_type": task_type, "name": name, "reason": "邀请类任务需要真实好友"})
+            continue
+        ok, reason = complete_activity_task(headers, task, task_from, opener)
+        if ok:
+            summary["completed"].append({"task_type": task_type, "name": name})
+        else:
+            summary["failed"].append({"task_type": task_type, "name": name, "message": reason})
+
+    # 回读任务列表确认
+    if summary["completed"]:
+        after_tasks, after_error = fetch_task_list(headers, task_from, opener)
+        if not after_error:
+            done_types = {
+                str(item.get("task_type") or "")
+                for item in after_tasks
+                if isinstance(item, dict) and (integer(item.get("task_status")) or 0) != 0
+            }
+            summary["confirmed"] = [
+                item["task_type"] for item in summary["completed"] if item["task_type"] in done_types
+            ]
+            summary["unconfirmed"] = [
+                item["task_type"] for item in summary["completed"] if item["task_type"] not in done_types
+            ]
+
+    # 连续签到里程碑奖励
+    panel, panel_error = read_activity_panel(headers, uk, opener)
+    if not panel_error:
+        reward_result = claim_continuous_rewards(headers, uk, panel, opener)
+        summary["rewards_claimed"] = reward_result["claimed"]
+        summary["rewards_failed"] = reward_result["failed"]
+
+    summary["ok"] = True
+    parts = []
+    if summary["completed"]:
+        parts.append("任务上报 %d 项" % len(summary["completed"]))
+    if summary.get("confirmed"):
+        parts.append("确认完成 %d 项" % len(summary["confirmed"]))
+    if summary["failed"]:
+        parts.append("失败 %d 项" % len(summary["failed"]))
+    if summary["rewards_claimed"]:
+        parts.append("连续奖励领取 %s 天" % "/".join(str(d) for d in summary["rewards_claimed"]))
+    summary["message"] = "；".join(parts) if parts else "任务中心暂无待办"
+    return summary
+
+
+def run_lottery_for_account(
+        bduss, web_stoken, extras=None, opener=None, ptoken="", max_draws=10):
+    """准备活动会话并执行抽奖；失败返回 message，不抛异常。"""
+    try:
+        activity_stoken = prepare_activity_stoken(bduss, web_stoken, ptoken, opener)
+    except Exception as error:
+        return {"ok": False, "message": "抽奖会话准备失败：%s" % error}
+    headers = activity_headers(bduss, activity_stoken, extras or [], ptoken)
+    uk, error = fetch_activity_uk(headers, opener)
+    if error:
+        return {"ok": False, "message": "抽奖会话身份失败：%s" % error}
+    return run_lottery(headers, uk, opener, max_draws=max_draws)
+
+
+def run_lottery(headers, uk, opener=None, max_draws=10):
+    """查看抽奖次数并用掉（kukuai30 任务奖励的抽奖券）。"""
+    summary = {"ok": False, "before": 0, "drawn": 0, "after": 0, "message": ""}
+    form = urllib.parse.urlencode({
+        "tid": LOTTERY_TID,
+        "action": "lottery_cnt",
+        "comp_ver": "2",
+    }).encode("utf-8")
+    h = dict(headers)
+    h["Content-Type"] = "application/x-www-form-urlencoded"
+    status, value, error = request_json(
+        "POST", LOTTERY_HOME_URL, h, body=form, opener=opener, label="抽奖面板响应")
+    if error or status != 200:
+        summary["message"] = error or ("抽奖面板读取失败：http=%s" % status)
+        return summary
+    data = value.get("data") if isinstance(value, dict) else None
+    count = integer(data.get("lottery_cnt")) if isinstance(data, dict) else None
+    if count is None:
+        count = integer(value.get("lottery_cnt")) if isinstance(value, dict) else None
+    count = max(0, count or 0)
+    summary["before"] = count
+    summary["after"] = count
+    summary["ok"] = True
+    if count <= 0:
+        summary["message"] = "暂无抽奖次数"
+        return summary
+    limit = min(count, max(0, int(max_draws)))
+    for _ in range(limit):
+        body = json.dumps({"tid": LOTTERY_TID, "cnt": 1}).encode("utf-8")
+        cstatus, cvalue, cerror = request_json(
+            "POST", LOTTERY_COMMIT_URL, headers, body=body, opener=opener, label="抽奖响应")
+        if cerror or cstatus != 200:
+            summary["message"] = cerror or ("抽奖失败：http=%s" % cstatus)
+            break
+        errno = integer(cvalue.get("errno")) if isinstance(cvalue, dict) else None
+        if errno not in (None, 0):
+            summary["message"] = "抽奖失败：errno=%s %s" % (errno, response_message(cvalue))
+            break
+        summary["drawn"] += 1
+    summary["after"] = max(0, count - summary["drawn"])
+    if not summary["message"]:
+        summary["message"] = "抽奖 %d 次（剩余 %d）" % (summary["drawn"], summary["after"])
+    return summary
+
+
 def checkin_one(name, bduss, ptoken, web_stoken, opener=None, extras=None):
     """默认执行 kukuai30 签到，返回 (ok, 摘要文本)。"""
     return checkin_thirty_days(bduss, web_stoken, extras, opener, ptoken)
@@ -773,6 +1068,9 @@ def main():
     token_mode = False
     legacy_freepoint = False
     version_mode = False
+    tasks_enabled = True
+    lottery_enabled = True
+    platform = "pc"
     for i, arg in enumerate(sys.argv[1:], 1):
         if arg == "--only" and i < len(sys.argv) - 1:
             only = sys.argv[i + 1]
@@ -782,6 +1080,12 @@ def main():
             legacy_freepoint = True
         elif arg == "--version":
             version_mode = True
+        elif arg == "--no-tasks":
+            tasks_enabled = False
+        elif arg == "--no-lottery":
+            lottery_enabled = False
+        elif arg == "--platform" and i < len(sys.argv) - 1:
+            platform = sys.argv[i + 1].strip().lower() or "pc"
     if version_mode:
         log("KukuAI Daily v%s" % VERSION)
         return 0
@@ -829,6 +1133,32 @@ def main():
             ok, msg = checkin_one(
                 acc["name"], bduss, acc["ptoken"], acc.get("web_stoken", ""),
                 opener, extras)
+            if ok and tasks_enabled:
+                try:
+                    task_result = run_activity_tasks(
+                        bduss,
+                        acc.get("web_stoken", ""),
+                        extras,
+                        opener,
+                        acc.get("ptoken", ""),
+                        platform,
+                    )
+                    msg += "；任务中心：%s" % task_result.get("message", "不可用")
+                except Exception as error:
+                    msg += "；任务中心异常：%s" % error
+            if ok and lottery_enabled:
+                try:
+                    lottery_result = run_lottery_for_account(
+                        bduss,
+                        acc.get("web_stoken", ""),
+                        extras,
+                        opener,
+                        acc.get("ptoken", ""),
+                    )
+                    if lottery_result.get("drawn"):
+                        msg += "；%s" % lottery_result.get("message", "")
+                except Exception as error:
+                    msg += "；抽奖异常：%s" % error
         ok_count += 1 if ok else 0
         lines.append(("%s %s：%s" % ("✅" if ok else "❌", acc["name"], msg)))
         log("   " + lines[-1])

@@ -299,6 +299,12 @@ class CliAndCompatibilityTests(unittest.TestCase):
                 KD, "proxy_opener", return_value=None))
             stack.enter_context(mock.patch.object(KD, "log"))
             notify = stack.enter_context(mock.patch.object(KD, "notify"))
+            stack.enter_context(mock.patch.object(
+                KD, "run_activity_tasks",
+                return_value={"ok": True, "message": "任务中心暂无待办"}))
+            stack.enter_context(mock.patch.object(
+                KD, "run_lottery_for_account",
+                return_value={"ok": True, "drawn": 0, "message": "暂无抽奖次数"}))
             new_checkin = stack.enter_context(mock.patch.object(
                 KD, "checkin_one", return_value=new_result))
             legacy = stack.enter_context(mock.patch.object(
@@ -431,6 +437,12 @@ class CliAndCompatibilityTests(unittest.TestCase):
                     KD, "proxy_opener", return_value=None))
                 stack.enter_context(mock.patch.object(KD, "log"))
                 stack.enter_context(mock.patch.object(KD, "notify"))
+                stack.enter_context(mock.patch.object(
+                    KD, "run_activity_tasks",
+                    return_value={"ok": True, "message": "任务中心暂无待办"}))
+                stack.enter_context(mock.patch.object(
+                    KD, "run_lottery_for_account",
+                    return_value={"ok": True, "drawn": 0, "message": "暂无抽奖次数"}))
                 code = KD.main()
 
         self.assertEqual(0, code)

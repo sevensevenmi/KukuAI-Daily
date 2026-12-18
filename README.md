@@ -86,6 +86,17 @@ POST /act/v2/kukuai30/homepage?uid=<uk>&tid=291651792210&<client-query>
 ---
 
 <a id="credentials"></a>
+## 🎯 任务中心（kukuai30）
+
+签到成功（或今日已签）后默认继续执行任务中心（`--no-tasks` 关闭，`--no-lottery` 关闭抽奖，`--platform web` 切 web 任务线）：
+
+- `GET /api/taskscore/tasklist?task_from=kuku_signin_30_pc` 读取任务列表
+- 非邀请任务 249 / 251 / 259 / 260 / 261 → `POST /api/genflowpro/activity/taskcomplete` 上报对应事件类型并回读
+- 邀请类任务 250 / 252 / 263 需要真实好友，跳过
+- 连续签到奖励：`POST /act/v2/kukuai30/claimreward?uid=&tid=291651792210&day=<day>`
+- 抽奖券：`/act/v2/component/lottery/homeinfo` → `lotterycommit`（单次最多 10 抽）
+
+
 ## 🔑 凭据与环境变量
 
 | 变量 | 必填 | 说明 |
